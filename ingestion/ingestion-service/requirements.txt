@@ -1,0 +1,9 @@
+APScheduler>=3.11,<4
+alembic>=1.14,<2
+nba_api>=1.12,<2
+pandas>=2.2,<4
+pip-system-certs>=4,<6
+pydantic>=2.9,<3
+psycopg[binary]>=3.2,<4
+python-dotenv>=1.0,<2
+SQLAlchemy>=2.0,<3

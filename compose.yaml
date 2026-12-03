@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nba_fantasy}
+      POSTGRES_USER: ${POSTGRES_USER:-nba_fantasy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nba_fantasy_dev_only}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ingestion-scheduler:
+    build:
+      context: ./ingestion/ingestion-service
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nba_fantasy}
+      POSTGRES_USER: ${POSTGRES_USER:-nba_fantasy}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nba_fantasy_dev_only}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      SCHEDULER_TIMEZONE: ${SCHEDULER_TIMEZONE:-America/New_York}
+      SCHEDULER_POLL_SECONDS: ${SCHEDULER_POLL_SECONDS:-15}
+      NBA_REQUEST_INTERVAL_SECONDS: ${NBA_REQUEST_INTERVAL_SECONDS:-0.8}
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+    volumes:
+      - ./.certs:/usr/local/share/ca-certificates:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
