@@ -14,4 +14,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-CMD ["sh", "-c", "update-ca-certificates && alembic upgrade head && python main.py scheduler start"]
+CMD ["sh", "-c", "update-ca-certificates && alembic upgrade head && python scheduler_main.py"]

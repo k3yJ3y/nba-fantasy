@@ -102,7 +102,6 @@ class SchedulerService:
             except Exception:
                 logger.exception("Could not release scheduler advisory lock")
             lock_connection.close()
-            self._nba_service.close()
 
     def _refresh_schedules(self) -> None:
         for schedule in self._repository.list_all():

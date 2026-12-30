@@ -1,210 +1,98 @@
-# NBA ingestion service
+# NBA Ingestion Service
 
-The service uses PostgreSQL, SQLAlchemy 2, Alembic migrations, and APScheduler 3.
-NBA Stats access is isolated in `clients/NbaStatsClient`; services normalize and
-persist provider data, and job classes add run tracking around those services.
-Injury and availability data is intentionally not included.
+Ingests NBA data (teams, players/rosters, schedules, box scores, derived player
+season averages, and standings) into PostgreSQL using SQLAlchemy 2, Alembic,
+and APScheduler 3. Injury/availability data is intentionally excluded.
 
-## Structure and data flow
-
-The service is deliberately layered. Provider-specific field names are parsed
-once at the HTTP boundary into DTOs. Services work with validated records and
-enums; repositories own SQL and transaction boundaries. Dictionaries are only
-used inside the NBA DataFrame adapter and at SQLAlchemy's bulk-insert boundary,
-where those libraries require mapping-shaped values.
+## How it works
 
 ```text
-main.py CLI ──> NbaService ──> IngestionJob ──> domain service
-                                      │               ├──> NbaStatsClient ──> provider DTO
-                                      │               └──> NbaRepository ──> PostgreSQL
-                                      └──> IngestionRunRepository ──> run history
-
-SchedulerService ──> same IngestionJob objects, triggered from job_schedules
+main.py           ──> cli/{parser,application,commands} ──> NbaService ──> jobs/services ──> PostgreSQL
+scheduler_main.py ──> NbaService ──> SchedulerService   ──> same jobs (schedules from job_schedules)
 ```
 
-### Application and configuration classes
+- **One-shot CLI (`main.py`):** handles migrations (`db upgrade`), manual syncs, JSON queries, and schedule administration. `main.py scheduler start` also remains available as a manual route to the scheduler.
+- **Scheduler (`scheduler_main.py`):** the deployed Docker worker. Runs Alembic migrations on startup, acquires a PostgreSQL advisory lock so only one scheduler runs at a time, and polls `job_schedules` every 15s for changes (no restart needed).
+- **Idempotency:** all syncs use PostgreSQL upserts. Player season averages are recalculated from per-game box scores; standings store the latest snapshot only.
+- **Exit codes:** `0` success, `1` runtime/unexpected error, `2` validation/usage error, `130` interrupted.
 
-| Class | Responsibility and how it is used |
-|---|---|
-| `Settings` | Reads database, scheduler, and NBA request settings from environment variables and `.env`. Constructed once by `NbaService`. |
-| `Database` | Owns the SQLAlchemy engine and typed session factory. Repositories share it; `NbaService.close()` disposes it. |
-| `NbaService` | Composition root: constructs the client, database repositories, domain services, query service, and typed job registry. Its `setup()` does initial loads; `sync_season()` runs the one-season sync sequence. |
-| `SeasonCalendar` | Computes the current NBA season and recent season labels used by setup and scheduled jobs. |
-| `SchedulerService` | Loads persisted cron schedules, validates time zones/cron expressions, refreshes them periodically, and ensures only one scheduler process holds the PostgreSQL advisory lock. It invokes the same jobs used by the CLI. |
-| `main.py` | CLI boundary. Parses command-line strings into enums, dispatches one-shot work, and serializes typed result records to JSON. |
+## Quick start (Docker Compose)
 
-### NBA client and typed data classes
+From the repository root:
 
-| Class | Responsibility and how it is used |
-|---|---|
-| `NbaStatsClient` | Rate-limits and retries NBA Stats requests, then converts endpoint DataFrames into validated DTOs. Network/provider details stop here. |
-| `NbaStatsDto` | Shared Pydantic configuration for provider DTOs. Unknown extra provider columns are ignored; fields used by ingestion are explicitly declared. |
-| `ScheduleGameDto` | Names and types the schedule columns used for dates, teams, scores, and game status. |
-| `PlayerGameLogDto`, `TeamGameLogDto` | Name and type the game-log columns used for player and team box scores. |
-| `StandingDto` | Names and types the current conference/division standings columns. |
-| `RosterPlayerDto`, `TeamDto` | Validate roster rows and static team catalog rows. |
-| `DomainRecord` | Base for normalized Pydantic models; rejects undeclared fields so misspelled domain attributes fail validation. |
-| `SeasonRecord`, `TeamRecord`, `TeamSeasonRecord` | Typed inputs for season, franchise/exhibition team, and season-specific conference/division persistence. |
-| `PlayerRecord`, `PlayerRosterRecord`, `RosterEntryRecord` | Typed player identity and roster rows; `RosterEntryRecord` groups the player and roster facts that are written together. |
-| `GameRecord`, `GameStatFields`, `PlayerGameStatsRecord`, `TeamGameStatsRecord` | Typed schedule and game-box-score persistence records. `GameStatFields` shares stat fields without duplicating conversion logic. |
-| `PlayerSeasonStatsRecord`, `TeamStandingRecord` | Typed inputs for derived player averages and the provider’s standings result. |
-| `TeamSummary`, `PlayerSummary`, `StandingSummary`, `GameSummary`, `PlayerSeasonStatsSummary` | Typed query projections returned to the CLI/application layer. |
-| `JobParameters`, `JobScheduleRecord`, `IngestionRunSummary` | Typed job arguments and schedule/run-history results. |
-| `GameType`, `GameStatus`, `SeasonType`, `IngestionJobId`, `JobRunStatus`, `SyncCommand`, `QueryCommand`, `JobAdminCommand` | Enums for domain classifications, job/run identities, and CLI subcommands. Shared values are declared once rather than repeated as string literals. |
-
-### Services and jobs
-
-| Class | Responsibility and how it is used |
-|---|---|
-| `TeamsService` | Syncs the static team catalog and season rosters; converts client DTOs into `TeamRecord`, `PlayerRecord`, and `PlayerRosterRecord`. |
-| `GamesService` | Validates the season, maps schedule DTOs to `GameRecord`, stores schedule-only opponents as non-NBA teams, and skips games whose participants have not yet been assigned. |
-| `GameStatsService` | Maps player/team game logs into typed game-stat records, upserts them, then asks the repository to refresh player season averages. |
-| `StandingsService` | Maps the provider’s standings into `TeamStandingRecord`; conference and division ranks are provider values, not calculated locally. |
-| `PlayerService` | Provides the player and season-average query operations used by `QueryService`. |
-| `QueryService` | Presents read operations for teams, players, games, standings, stats, and recent job runs. Its results are typed summary records. |
-| `IngestionJob` | Shared execution wrapper: creates a run-history row, executes work, records counts or failure, logs the outcome, and re-raises errors. |
-| `SyncTeamsJob`, `SyncRostersJob`, `SyncScheduleJob`, `SyncBoxScoresJob`, `SyncStandingsJob` | Small job adapters that call the corresponding domain service and return a `JobResult`. The scheduler and one-shot CLI both use these same instances. |
-
-### Database classes
-
-`Base` is the SQLAlchemy declarative base. Each model corresponds to one durable
-table and is created/changed only through Alembic migrations:
-
-| Model | Stored data |
-|---|---|
-| `Season` | Canonical season identifier and start/end years. |
-| `Team`, `TeamSeason` | Team identity, NBA/non-NBA flag, and season-specific conference/division. |
-| `Player`, `PlayerRoster` | Player identity and team membership/roster details for a season. |
-| `Game` | Season schedule, game type/status, teams, dates, and final scores. |
-| `PlayerGameStats`, `TeamGameStats` | Per-game box-score facts, the source for recalculating player season averages. |
-| `PlayerSeasonStats` | Read-friendly regular-season averages and shooting percentages. |
-| `TeamStanding` | Latest official standings for a season; historical daily snapshots are not stored. |
-| `IngestionRun` | Run status, counts, parameters, and error message for each job execution. |
-| `JobSchedule` | Enabled state, cron expression, and time zone for each registered job. |
-
-| Repository | Responsibility |
-|---|---|
-| `NbaRepository` | Typed data upserts and domain queries. Each bulk operation uses a transaction; larger upserts are batched. Only this layer converts validated records into mappings for SQLAlchemy’s PostgreSQL bulk insert. |
-| `IngestionRunRepository` | Creates, completes, fails, and lists `IngestionRun` records. |
-| `JobScheduleRepository` | Initializes defaults without overwriting user edits, returns typed schedules, and persists enable/cron changes. |
-
-## Local setup
-
-From the repository root in PowerShell:
-
-```powershell
-Copy-Item .env.example .env
+```zsh
+cp .env.example .env
 docker compose up -d --build
 ```
 
-Compose starts PostgreSQL and a single scheduler container. The scheduler applies
-Alembic migrations before starting. To backfill the current and previous NBA
-seasons once:
+If port `5432` is already in use, change `POSTGRES_PORT` in `.env` (for example `5433`) before starting.
 
-```powershell
-docker compose run --rm ingestion-scheduler python main.py setup
+To load initial data immediately instead of waiting for cron runs:
+
+```zsh
+docker compose exec ingestion-scheduler python main.py setup
 ```
 
-Run one operation once, or query stored data:
+`setup` loads teams plus rosters, schedule, box scores, and standings for the current and previous seasons. Add `--seasons 2026-27` to limit it.
 
-```powershell
-docker compose run --rm ingestion-scheduler python main.py sync schedule --season 2026-27
-docker compose run --rm ingestion-scheduler python main.py query teams
-docker compose run --rm ingestion-scheduler python main.py query players --team-id 1610612738 --season 2026-27
-docker compose run --rm ingestion-scheduler python main.py query standings --season 2026-27
-docker compose run --rm ingestion-scheduler python main.py query player-stats --season 2026-27
-docker compose run --rm ingestion-scheduler python main.py query runs
+Check status and logs:
+
+```zsh
+docker compose ps
+docker compose logs -f ingestion-scheduler
 ```
 
-The one-shot sync commands use idempotent PostgreSQL upserts. Running one again
-updates the same provider-keyed records rather than inserting duplicates.
+Stop with `docker compose down` (keeps the PostgreSQL volume).
 
-## Intended long-running operation
+## Common commands
 
-Use one persistent `ingestion-scheduler` container for recurring jobs; do not
-start multiple schedulers manually. PostgreSQL holds the data and job settings,
-and the advisory lock prevents a second scheduler from running jobs concurrently.
-On startup the scheduler applies migrations, registers the configured jobs, and
-polls `job_schedules` for edits. Jobs resolve the current season when they run.
+Run inside the running container with `docker compose exec` (or use `docker compose run --rm` if the container is stopped):
 
-1. Start the database and scheduler with `docker compose up -d --build`.
-2. Run `docker compose run --rm ingestion-scheduler python main.py setup` once
-   for the initial current/previous-season load.
-3. Leave the scheduler running. Use `docker compose logs -f ingestion-scheduler`
-   and `docker compose run --rm ingestion-scheduler python main.py query runs`
-   to check operation; use `jobs list`, `jobs set`, `jobs enable`, or `jobs
-   disable` to manage schedules without restarting.
-4. Stop containers with `docker compose down` when needed. The named database
-   volume remains. Do not remove that volume if the stored data must be kept.
+```zsh
+# Sync data (hits live NBA Stats API except `teams`, which is bundled)
+docker compose exec ingestion-scheduler python main.py sync season --season 2026-27
+docker compose exec ingestion-scheduler python main.py sync <teams|rosters|schedule|box-scores|standings> [--season 2026-27]
 
-The NBA Stats service is unofficial and subject to network restrictions. Some
-networks intercept HTTPS using a private root CA that Windows trusts but Docker
-does not. Place an approved PEM-encoded root CA certificate (`*.crt`) in the
-repository-root `.certs` directory. Compose mounts that directory read-only;
-container startup adds its certificates to the system trust store, which
-`REQUESTS_CA_BUNDLE` uses. The directory is git-ignored because trusted roots are
-machine/network-specific. Do not turn off certificate verification.
+# Query stored PostgreSQL data (outputs JSON)
+docker compose exec ingestion-scheduler python main.py query teams
+docker compose exec ingestion-scheduler python main.py query players [--team-id 1610612738] [--season 2026-27]
+docker compose exec ingestion-scheduler python main.py query games [--season 2026-27]
+docker compose exec ingestion-scheduler python main.py query standings [--season 2026-27]
+docker compose exec ingestion-scheduler python main.py query player-stats [--season 2026-27]
+docker compose exec ingestion-scheduler python main.py query runs
 
-For native development, install `requirements.txt` from this directory, then run
-`python main.py db upgrade` before using the `setup`, `sync`, `query`, or `jobs`
-commands. The repository-root `.env` configures the local database; the Compose
-service overrides the database host to `postgres` on the Compose network.
-If you add or update a certificate in `.certs`, recreate the scheduler with
-`docker compose up -d --build`. TLS verification stays enabled.
-
-For development, install `requirements-dev.txt` instead of `requirements.txt`
-to include the static type checker. From this directory run:
-
-```powershell
-python -m mypy clients database domain jobs services main.py scheduler_service.py settings.py
+# Manage cron schedules (reloaded automatically every 15s)
+docker compose exec ingestion-scheduler python main.py jobs list
+docker compose exec ingestion-scheduler python main.py jobs set sync-box-scores --cron "*/15 1-5 * * *" --timezone America/New_York
+docker compose exec ingestion-scheduler python main.py jobs disable sync-rosters
+docker compose exec ingestion-scheduler python main.py jobs enable sync-rosters
 ```
 
-The checker requires explicit types on application functions. External NBA API
-column names remain strings only in `clients/nba_stats_dto.py`; database column
-names remain in SQLAlchemy models and repository queries.
+## Default schedules
 
-## Scheduled jobs
+Configured in `America/New_York` (five-field cron format):
 
-Schedules are stored in the `job_schedules` table. The scheduler checks for
-changes every 15 seconds by default, so cron expressions and enabled flags can
-be changed without restarting it:
-
-```powershell
-docker compose run --rm ingestion-scheduler python main.py jobs list
-docker compose run --rm ingestion-scheduler python main.py jobs set sync-box-scores --cron "*/15 1-5 * * *" --timezone America/New_York
-docker compose run --rm ingestion-scheduler python main.py jobs disable sync-rosters
-docker compose run --rm ingestion-scheduler python main.py jobs enable sync-rosters
-```
-
-Default schedules use `America/New_York`:
-
-| Job | Default cron | Data |
+| Job | Cron | What it syncs |
 |---|---|---|
-| `sync-teams` | `0 5 * * 1` | Static team identities, weekly |
-| `sync-rosters` | `30 5 * * *` | Current-season roster, daily |
-| `sync-schedule` | `0 6 * * *` | Current-season games, daily |
-| `sync-box-scores` | `*/30 1-5 * * *` | Reconcile current-season team and player box scores |
-| `sync-standings` | `15 7 * * *` | Current-season conference/division standings |
+| `sync-teams` | `0 5 * * 1` | Static NBA team catalog (weekly) |
+| `sync-rosters` | `30 5 * * *` | Current-season players and rosters (daily) |
+| `sync-schedule` | `0 6 * * *` | Current-season game schedule/results (daily) |
+| `sync-box-scores` | `*/30 1-5 * * *` | Current-season team/player box scores and averages |
+| `sync-standings` | `15 7 * * *` | Current-season standings (daily) |
 
-Cron expressions follow the standard five-field format. The scheduler uses a
-PostgreSQL advisory lock so only one scheduler process can run at a time. Each
-job run is recorded in `ingestion_runs`; failed jobs are logged and marked failed.
+Schedules do not run on container startup; APScheduler waits for the next cron match. `sync-box-scores` ensures teams and schedules exist first if those tables are empty.
 
-## Stored data
+## Local development
 
-- Teams, season-specific conference/division membership, players, and rosters
-- Season schedules/results, per-game team stats, and per-game player stats
-- Recalculated player season averages and current official standings
-- Job schedule configuration and ingestion run history
+Targets **Python 3.12+**. From `ingestion/ingestion-service/`:
 
-Schedule-only opponents that are not NBA franchises are retained in `teams`
-with `is_nba=false`; team and roster queries default to NBA franchises.
+```zsh
+pip install -r requirements-dev.txt
+python main.py db upgrade
+python -m mypy cli clients database domain jobs services main.py scheduler_main.py scheduler_service.py settings.py
+```
 
-Player season summaries are recalculated from game-level records after box-score
-ingestion, so provider corrections flow through to the averages. Standings are
-the latest provider result, not a historical daily snapshot.
+### Notes
 
-The NBA Stats endpoints used through `nba_api` are not an officially supported
-service contract and may throttle or change. For production fantasy availability
-or injury data, choose a provider with an appropriate documented feed and usage
-rights.
+- **Private root CA (optional):** if HTTPS requests to NBA Stats are intercepted on your network, put approved PEM `*.crt` files in repo-root `.certs/` and rebuild (`docker compose up -d --build`). TLS verification stays enabled.
+- **Unofficial data source:** `nba_api` calls unofficial NBA Stats endpoints that may throttle or change.
